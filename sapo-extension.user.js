@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SAPO EXTENSION
 // @namespace    sapo-extension
-// @version      1.1.1
+// @version      1.2.0
 // @description  Bộ công cụ tiện ích cho Sapo POS – tự động hóa thao tác bán hàng
 // @match        https://*.mysapo.net/admin/*
 // @grant        GM_getValue
@@ -308,7 +308,7 @@
   SapoExt.register({
     id: 'autoOpenLoyalty',
     name: 'Tự mở Loyalty và áp dụng chiết khấu hạng',
-    description: 'Khi đơn có khách có hạng thành viên và có sản phẩm, tự mở Loyalty, bật chiết khấu hạng, bấm Áp dụng rồi đóng lại. Chạy lại mỗi khi đổi khách hoặc thay đổi hàng.',
+    description: 'Khi đơn có khách có hạng thành viên và có sản phẩm, tự mở Loyalty, bật chiết khấu hạng, bấm Áp dụng rồi đóng lại. Mỗi đơn chỉ chạy 1 lần; chạy lại khi đổi khách/đơn hoặc khi lần trước Sapo khóa.',
     defaultEnabled: true,
     options: [],
     init({ log, dom, onDomChange }) {
@@ -347,7 +347,7 @@
           let p = tier; for (let i = 0; i < 3 && p.parentElement; i++) p = p.parentElement;
           html = p.outerHTML.replace(/\s+/g, ' ').slice(0, 2500);
         }
-        return { lastReason, sig: orderSignature(), tierText: tier && tier.textContent, tierTag: tier && tier.tagName, tierHTML: html };
+        return { lastReason, tab: activeOrderTab(), done: [...doneKeys], lockedSig, sig: orderSignature(), tierText: tier && tier.textContent, tierTag: tier && tier.tagName, tierHTML: html };
       };
 
       function orderSignature() {
@@ -355,10 +355,28 @@
         const count = (text.match(/Sản phẩm\s*\((\d+)\)/) || [])[1] || '0';
         const subtotal = (text.match(/tiền hàng[\s\S]{0,60}?(\d[\d.,]*)\s*[đ₫]/i) || [])[1] || '';
         const customer = (text.match(/[^\n]{1,60}-\s*0\d{8,10}/) || [])[0] || '';
-        return { count: +count, sig: `${customer}|${count}|${subtotal}` };
+        return { count: +count, customer, sig: `${customer}|${count}|${subtotal}` };
       }
 
-      async function run(tier, sig) {
+      // Đơn đang mở, vd "Đơn 8" (để mỗi đơn chỉ áp dụng 1 lần)
+      function activeOrderTab() {
+        const tabs = [...document.querySelectorAll('body *')].filter(el =>
+          el.children.length === 0 && /^Đơn\s*\d+$/.test((el.textContent || '').trim()));
+        for (const t of tabs) {
+          let p = t;
+          for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+            if (/active|selected|current/i.test(p.className || '') || p.getAttribute('aria-selected') === 'true') {
+              return t.textContent.trim();
+            }
+          }
+        }
+        return tabs.length === 1 ? tabs[0].textContent.trim() : '';
+      }
+
+      const doneKeys = new Set();    // khách|đơn đã áp dụng xong
+      let lockedSig = null;          // lần trước bị khóa ở trạng thái đơn này
+
+      async function run(tier, sig, key) {
         busy = true;
         try {
           log('Đơn thay đổi → tự mở Loyalty', sig);
@@ -373,6 +391,8 @@
             return s === 'pending' ? null : s;
           }, 2500);
           log('Kết quả:', r || 'hết thời gian chờ');
+          if (r === 'locked') { lockedSig = sig; log('Sapo đang khóa – sẽ thử lại khi đơn thay đổi'); }
+          else { doneKeys.add(key); log('Đã áp dụng cho', key, '– thêm hàng sẽ không chạy lại'); }
 
           // nếu popup vẫn mở (đã bật sẵn, bị khóa...) thì đóng lại
           await sleep(800);
@@ -385,12 +405,21 @@
       onDomChange(() => {
         if (busy || Loyalty.findLabel()) return;          // đang chạy hoặc popup đang mở
         const tier = findTierLink();
-        if (!tier) return why('Chưa thấy dòng hạng thành viên (chưa chọn khách có hạng?)');
-        const { count, sig } = orderSignature();
+        if (!tier) {
+          // bỏ khách khỏi đơn → Sapo bỏ luôn chiết khấu, nên cho phép chạy lại khi chọn khách lần sau
+          const tab = activeOrderTab();
+          for (const k of [...doneKeys]) if (k.endsWith('|' + tab)) doneKeys.delete(k);
+          lastSig = null;
+          return why('Chưa thấy dòng hạng thành viên (chưa chọn khách có hạng?)');
+        }
+        const { count, sig, customer } = orderSignature();
         if (count < 1) return why('Đơn chưa có sản phẩm');
-        if (sig === lastSig) return why('Đơn không đổi, không chạy lại');
+        const key = `${customer}|${activeOrderTab()}`;
+        if (doneKeys.has(key)) return why('Đã áp dụng cho đơn này rồi – không mở lại');
+        if (sig === lockedSig) return why('Lần trước bị khóa, chờ đơn thay đổi');
+        if (sig === lastSig) return;
         lastSig = sig;
-        run(tier, sig);
+        run(tier, sig, key);
       }, 1200);
     }
   });
