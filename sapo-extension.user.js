@@ -1,0 +1,276 @@
+// ==UserScript==
+// @name         SAPO EXTENSION
+// @namespace    sapo-extension
+// @version      1.0.0
+// @description  Bộ công cụ tiện ích cho Sapo POS – tự động hóa thao tác bán hàng
+// @match        https://*.mysapo.net/admin/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/chinhcc7/sapo-extension/main/sapo-extension.user.js
+// @downloadURL  https://raw.githubusercontent.com/chinhcc7/sapo-extension/main/sapo-extension.user.js
+// ==/UserScript==
+
+/*
+ * MỖI LẦN SỬA CODE: tăng @version ở trên (vd 1.0.0 -> 1.0.1) rồi đẩy lên GitHub.
+ * Tampermonkey chỉ cập nhật khi thấy số version mới lớn hơn.
+ *
+ * THÊM TÍNH NĂNG MỚI: thêm 1 khối SapoExt.register({...}) trong phần "CÁC TÍNH NĂNG" bên dưới.
+ */
+
+(function () {
+  'use strict';
+
+  // ============================================================
+  //  LÕI (không cần sửa khi thêm tính năng)
+  // ============================================================
+  const SapoExt = (() => {
+    const features = [];
+    const STORE_KEY = 'sapoSettings';
+    let settings = GM_getValue(STORE_KEY, null) || { global: { debug: true }, features: {} };
+
+    const save = () => GM_setValue(STORE_KEY, settings);
+
+    function featureCfg(f) {
+      if (!settings.features[f.id]) settings.features[f.id] = {};
+      const c = settings.features[f.id];
+      if (c.enabled === undefined) c.enabled = f.defaultEnabled;
+      c.options = c.options || {};
+      for (const o of f.options || []) if (c.options[o.id] === undefined) c.options[o.id] = o.default;
+      return c;
+    }
+
+    const log = (id, ...a) => settings.global.debug && console.log(`[SAPO EXT][${id}]`, ...a);
+
+    // ---- Tiện ích DOM ----
+    const dom = {
+      findByText(text, root = document.body) {
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = w.nextNode())) if (n.nodeValue && n.nodeValue.trim() === text) return n.parentElement;
+        return null;
+      },
+      findNear(el, selector, levels = 5) {
+        for (let i = 0; i < levels && el; i++) {
+          const f = el.querySelector(selector);
+          if (f) return f;
+          el = el.parentElement;
+        }
+        return null;
+      },
+      findButton(text, fromEl = document.body, excludeText) {
+        let el = fromEl;
+        while (el) {
+          const b = [...el.querySelectorAll('button')].find(b => {
+            const t = b.textContent.trim();
+            return t.startsWith(text) && (!excludeText || !t.includes(excludeText));
+          });
+          if (b) return b;
+          if (el === document.body) break;
+          el = el.parentElement;
+        }
+        return null;
+      },
+      isChecked(sw) {
+        const i = sw.matches('input') ? sw : sw.querySelector('input[type="checkbox"]');
+        if (i) return i.checked;
+        const a = sw.getAttribute('aria-checked');
+        if (a != null) return a === 'true';
+        return /checked|active|\bon\b/i.test(sw.className);
+      },
+      isDisabled(el) {
+        const i = el.matches('input,button') ? el : el.querySelector('input');
+        return (i && i.disabled) || el.getAttribute('aria-disabled') === 'true' ||
+          /disabled/i.test(el.className) || !!el.closest('[class*="disabled" i]');
+      }
+    };
+
+    // ---- Theo dõi thay đổi trang ----
+    const watchers = [];
+    function startObserver() {
+      new MutationObserver(mut => {
+        // bỏ qua thay đổi bên trong bảng cài đặt của chính tiện ích
+        if (mut.every(m => m.target.id === 'sapo-ext-root' || m.target.closest?.('#sapo-ext-root'))) return;
+        for (const w of watchers) {
+          clearTimeout(w.timer);
+          w.timer = setTimeout(() => { if (w.cfg.enabled) w.fn(); }, w.delay);
+        }
+      }).observe(document.body, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['class', 'disabled', 'aria-disabled', 'aria-checked']
+      });
+    }
+
+    function start() {
+      for (const f of features) {
+        const cfg = featureCfg(f);
+        try {
+          f.init({
+            options: cfg.options,                        // đọc trực tiếp, đổi cài đặt có hiệu lực ngay
+            log: (...a) => log(f.id, ...a),
+            dom,
+            onDomChange: (fn, delay = 150) => watchers.push({ fn, delay, cfg, timer: null }),
+            isEnabled: () => cfg.enabled
+          });
+        } catch (e) { console.error('[SAPO EXT]', f.id, e); }
+      }
+      save();
+      startObserver();
+      buildPanel();
+      log('core', 'Đã chạy, phiên bản', GM_info?.script?.version);
+    }
+
+    // ---- Nút nổi + bảng cài đặt ----
+    function buildPanel() {
+      const host = document.createElement('div');
+      host.id = 'sapo-ext-root';
+      document.body.appendChild(host);
+      const root = host.attachShadow({ mode: 'open' }); // tách CSS, không ảnh hưởng giao diện Sapo
+
+      root.innerHTML = `
+        <style>
+          * { box-sizing: border-box; font-family: system-ui, "Segoe UI", sans-serif; }
+          .fab { position: fixed; right: 0; top: 45%; z-index: 2147483646; width: 34px; height: 40px;
+                 border: 0; border-radius: 10px 0 0 10px; background: #1d4ed8; color: #fff; font-weight: 700;
+                 font-size: 13px; cursor: pointer; opacity: .55; transition: .2s; box-shadow: 0 2px 8px #0003; }
+          .fab:hover, .fab.open { opacity: 1; width: 40px; }
+          .panel { position: fixed; right: 48px; top: 30%; z-index: 2147483647; width: 320px; background: #fff;
+                   color: #1f2937; border-radius: 12px; box-shadow: 0 10px 30px #0004; overflow: hidden;
+                   font-size: 13px; line-height: 1.4; display: none; }
+          .panel.open { display: block; }
+          header { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px;
+                   background: #0a2b6b; color: #fff; }
+          header b { font-size: 15px; } header small { opacity: .7; margin-left: 6px; }
+          .x { background: none; border: 0; color: #fff; font-size: 18px; cursor: pointer; }
+          .list { padding: 4px 14px; max-height: 60vh; overflow: auto; }
+          .feature { padding: 10px 0; border-bottom: 1px solid #e5e7eb; }
+          .row { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
+          .name { font-weight: 600; } .desc { color: #6b7280; font-size: 12px; margin-top: 2px; }
+          .opts { margin-top: 6px; } .opts.off { opacity: .4; pointer-events: none; }
+          label.opt { display: flex; gap: 6px; align-items: center; margin-top: 4px; cursor: pointer; }
+          .foot { padding: 8px 14px; background: #f9fafb; font-size: 12px; }
+          .sw { position: relative; width: 36px; height: 20px; flex-shrink: 0; }
+          .sw input { opacity: 0; width: 0; height: 0; }
+          .sl { position: absolute; inset: 0; background: #d1d5db; border-radius: 20px; cursor: pointer; transition: .2s; }
+          .sl::before { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px;
+                        background: #fff; border-radius: 50%; transition: .2s; }
+          .sw input:checked + .sl { background: #1d4ed8; }
+          .sw input:checked + .sl::before { transform: translateX(16px); }
+        </style>
+        <button class="fab" title="SAPO EXTENSION (Alt+S)">SE</button>
+        <div class="panel">
+          <header><div><b>SAPO EXTENSION</b><small>v${GM_info?.script?.version || ''}</small></div>
+            <button class="x" title="Đóng">×</button></header>
+          <div class="list"></div>
+          <div class="foot"><label class="opt"><input type="checkbox" class="dbg"> Ghi log ra Console (F12)</label></div>
+        </div>`;
+
+      const fab = root.querySelector('.fab');
+      const panel = root.querySelector('.panel');
+      const toggle = open => {
+        const o = open ?? !panel.classList.contains('open');
+        panel.classList.toggle('open', o);
+        fab.classList.toggle('open', o);
+      };
+      fab.onclick = () => toggle();
+      root.querySelector('.x').onclick = () => toggle(false);
+      document.addEventListener('keydown', e => {
+        if (e.altKey && (e.key === 's' || e.key === 'S')) { e.preventDefault(); toggle(); }
+        if (e.key === 'Escape' && panel.classList.contains('open')) toggle(false);
+      });
+
+      const list = root.querySelector('.list');
+      for (const f of features) {
+        const cfg = featureCfg(f);
+        const el = document.createElement('div');
+        el.className = 'feature';
+        el.innerHTML = `<div class="row"><div><div class="name"></div><div class="desc"></div></div>
+          <label class="sw"><input type="checkbox"><span class="sl"></span></label></div><div class="opts"></div>`;
+        el.querySelector('.name').textContent = f.name;
+        el.querySelector('.desc').textContent = f.description;
+        const main = el.querySelector('.sw input');
+        const opts = el.querySelector('.opts');
+        main.checked = cfg.enabled;
+        opts.classList.toggle('off', !cfg.enabled);
+        main.onchange = () => { cfg.enabled = main.checked; opts.classList.toggle('off', !cfg.enabled); save(); };
+
+        for (const o of f.options || []) {
+          const lab = document.createElement('label');
+          lab.className = 'opt';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = cfg.options[o.id];
+          cb.onchange = () => { cfg.options[o.id] = cb.checked; save(); };
+          lab.append(cb, document.createTextNode(o.label));
+          opts.appendChild(lab);
+        }
+        list.appendChild(el);
+      }
+
+      const dbg = root.querySelector('.dbg');
+      dbg.checked = settings.global.debug;
+      dbg.onchange = () => { settings.global.debug = dbg.checked; save(); };
+    }
+
+    return { register: f => features.push(f), start };
+  })();
+
+  // ============================================================
+  //  CÁC TÍNH NĂNG – thêm tính năng mới bằng 1 khối register()
+  // ============================================================
+
+  SapoExt.register({
+    id: 'autoMemberDiscount',
+    name: 'Tự bật chiết khấu hạng thành viên',
+    description: 'Khi mở popup Loyalty, tự bật "Áp dụng chiết khấu hạng thành viên".',
+    defaultEnabled: true,
+    options: [
+      { id: 'autoClickApply', label: 'Bật xong tự bấm nút "Áp dụng"', default: true }
+    ],
+    init({ options, log, dom, onDomChange }) {
+      const LABEL = 'Áp dụng chiết khấu hạng thành viên';
+      const handled = new WeakSet();
+
+      onDomChange(() => {
+        const label = dom.findByText(LABEL);
+        if (!label) return;
+        const sw = dom.findNear(label,
+          'input[type="checkbox"], [role="switch"], [class*="switch" i], [class*="toggle" i]');
+        if (!sw) { log('Không tìm thấy công tắc cạnh nhãn'); return; }
+        if (handled.has(sw)) return;
+        if (dom.isChecked(sw)) { handled.add(sw); log('Đã bật sẵn'); return; }
+        if (dom.isDisabled(sw)) { log('Công tắc đang khóa (đơn chưa có sản phẩm?) – chờ...'); return; }
+
+        sw.click();
+        handled.add(sw);
+        log('Đã bật chiết khấu hạng thành viên');
+
+        if (options.autoClickApply) {
+          setTimeout(() => {
+            const btn = dom.findButton('Áp dụng', label, LABEL);
+            if (btn && !btn.disabled) { btn.click(); log('Đã bấm Áp dụng'); }
+            else log('Nút Áp dụng chưa bấm được');
+          }, 300);
+        }
+      });
+    }
+  });
+
+  // --- Mẫu thêm tính năng mới (bỏ dấu // để dùng) ---
+  // SapoExt.register({
+  //   id: 'tenTinhNang',
+  //   name: 'Tên hiển thị',
+  //   description: 'Mô tả ngắn',
+  //   defaultEnabled: false,
+  //   options: [ { id: 'tuyChon1', label: 'Mô tả tùy chọn', default: false } ],
+  //   init({ options, log, dom, onDomChange }) {
+  //     onDomChange(() => {
+  //       const el = dom.findByText('Chữ trên giao diện');
+  //       if (!el) return;
+  //       log('Tìm thấy', el);
+  //     });
+  //   }
+  // });
+
+  SapoExt.start();
+})();
