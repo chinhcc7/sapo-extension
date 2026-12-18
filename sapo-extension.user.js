@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SAPO EXTENSION
 // @namespace    sapo-extension
-// @version      1.0.0
+// @version      1.1.0
 // @description  Bộ công cụ tiện ích cho Sapo POS – tự động hóa thao tác bán hàng
 // @match        https://*.mysapo.net/admin/*
 // @grant        GM_getValue
@@ -212,7 +212,52 @@
       dbg.onchange = () => { settings.global.debug = dbg.checked; save(); };
     }
 
-    return { register: f => features.push(f), start };
+    return { register: f => features.push(f), start, dom };
+  })();
+
+  // ============================================================
+  //  TIỆN ÍCH RIÊNG CHO POPUP LOYALTY (dùng chung cho các tính năng)
+  // ============================================================
+  const Loyalty = (() => {
+    const dom = SapoExt.dom;
+    const LABEL = 'Áp dụng chiết khấu hạng thành viên';
+    const SWITCH = 'input[type="checkbox"], [role="switch"], [class*="switch" i], [class*="toggle" i]';
+
+    const findLabel = () => dom.findByText(LABEL);
+
+    // Trả về: 'none' (chưa có popup) | 'on' (đã bật) | 'locked' (Sapo khóa) | 'pending' (vừa bấm, chờ cập nhật) | 'noswitch'
+    function enableDiscount({ clickApply = true, log = () => {} } = {}) {
+      const label = findLabel();
+      if (!label) return 'none';
+      const sw = dom.findNear(label, SWITCH);
+      if (!sw) return 'noswitch';
+      if (dom.isChecked(sw)) return 'on';
+      if (sw.dataset.sapoextDone) return 'pending';   // đã bấm rồi, chờ giao diện cập nhật
+      if (dom.isDisabled(sw)) return 'locked';
+
+      sw.dataset.sapoextDone = '1';
+      sw.click();
+      log('Đã bật chiết khấu hạng thành viên');
+      if (clickApply) {
+        setTimeout(() => {
+          const btn = dom.findButton('Áp dụng', label, LABEL);
+          if (btn && !btn.disabled) { btn.click(); log('Đã bấm Áp dụng'); }
+          else log('Nút Áp dụng chưa bấm được');
+        }, 300);
+      }
+      return 'pending';
+    }
+
+    function close() {
+      const label = findLabel();
+      if (!label) return;
+      // chỉ bấm "Hủy" của popup; không tìm nút X chung chung để tránh bấm nhầm nút đóng đơn hàng
+      const btn = dom.findButton('Hủy', label);
+      if (btn) btn.click();
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+
+    return { findLabel, enableDiscount, close };
   })();
 
   // ============================================================
@@ -227,32 +272,89 @@
     options: [
       { id: 'autoClickApply', label: 'Bật xong tự bấm nút "Áp dụng"', default: true }
     ],
-    init({ options, log, dom, onDomChange }) {
-      const LABEL = 'Áp dụng chiết khấu hạng thành viên';
-      const handled = new WeakSet();
+    init({ options, log, onDomChange }) {
+      onDomChange(() => {
+        const r = Loyalty.enableDiscount({ clickApply: options.autoClickApply, log });
+        if (r === 'locked') log('Công tắc đang khóa (đơn chưa đủ điều kiện?) – chờ...');
+      });
+    }
+  });
+
+  SapoExt.register({
+    id: 'autoOpenLoyalty',
+    name: 'Tự mở Loyalty và áp dụng chiết khấu hạng',
+    description: 'Khi đơn có khách có hạng thành viên và có sản phẩm, tự mở Loyalty, bật chiết khấu hạng, bấm Áp dụng rồi đóng lại. Chạy lại mỗi khi đổi khách hoặc thay đổi hàng.',
+    defaultEnabled: true,
+    options: [],
+    init({ log, dom, onDomChange }) {
+      let lastSig = null;
+      let busy = false;
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+      async function waitFor(fn, timeout = 4000) {
+        const t0 = Date.now();
+        while (Date.now() - t0 < timeout) {
+          const v = fn();
+          if (v) return v;
+          await sleep(150);
+        }
+        return null;
+      }
+
+      // Dòng hạng thành viên của khách, vd "kim cương: 520 Điểm"
+      function findTierLink() {
+        const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = w.nextNode())) {
+          const t = (n.nodeValue || '').trim();
+          if (/^.{1,40}:\s*[\d.,]+\s*Điểm$/i.test(t) && !n.parentElement.closest('[role="dialog"], .modal')) {
+            return n.parentElement;
+          }
+        }
+        return null;
+      }
+
+      function orderSignature() {
+        const text = document.body.innerText;
+        const count = (text.match(/Sản phẩm\s*\((\d+)\)/) || [])[1] || '0';
+        const subtotal = (text.match(/tiền hàng[^\n]*\n?[^\n]*?([\d.,]+)\s*đ/i) || [])[1] || '';
+        const customer = (text.match(/[^\n]{1,60}-\s*0\d{8,10}/) || [])[0] || '';
+        return { count: +count, sig: `${customer}|${count}|${subtotal}` };
+      }
+
+      async function run(tier, sig) {
+        busy = true;
+        try {
+          log('Đơn thay đổi → tự mở Loyalty', sig);
+          (tier.closest('a, button, [role="button"]') || tier).click();
+          const label = await waitFor(() => Loyalty.findLabel());
+          if (!label) { log('Không mở được popup Loyalty'); return; }
+
+          // chờ công tắc bật xong (tính năng "Tự bật chiết khấu" làm), hoặc tự làm nếu tính năng đó đang tắt
+          await sleep(400);
+          let r = await waitFor(() => {
+            const s = Loyalty.enableDiscount({ clickApply: true, log });
+            return s === 'pending' ? null : s;
+          }, 2500);
+          log('Kết quả:', r || 'hết thời gian chờ');
+
+          // nếu popup vẫn mở (đã bật sẵn, bị khóa...) thì đóng lại
+          await sleep(800);
+          if (Loyalty.findLabel()) Loyalty.close();
+        } finally {
+          busy = false;
+        }
+      }
 
       onDomChange(() => {
-        const label = dom.findByText(LABEL);
-        if (!label) return;
-        const sw = dom.findNear(label,
-          'input[type="checkbox"], [role="switch"], [class*="switch" i], [class*="toggle" i]');
-        if (!sw) { log('Không tìm thấy công tắc cạnh nhãn'); return; }
-        if (handled.has(sw)) return;
-        if (dom.isChecked(sw)) { handled.add(sw); log('Đã bật sẵn'); return; }
-        if (dom.isDisabled(sw)) { log('Công tắc đang khóa (đơn chưa có sản phẩm?) – chờ...'); return; }
-
-        sw.click();
-        handled.add(sw);
-        log('Đã bật chiết khấu hạng thành viên');
-
-        if (options.autoClickApply) {
-          setTimeout(() => {
-            const btn = dom.findButton('Áp dụng', label, LABEL);
-            if (btn && !btn.disabled) { btn.click(); log('Đã bấm Áp dụng'); }
-            else log('Nút Áp dụng chưa bấm được');
-          }, 300);
-        }
-      });
+        if (busy || Loyalty.findLabel()) return;          // đang chạy hoặc popup đang mở
+        const tier = findTierLink();
+        if (!tier) return;                                // khách chưa có hạng / chưa chọn khách
+        const { count, sig } = orderSignature();
+        if (count < 1 || sig === lastSig) return;
+        lastSig = sig;
+        run(tier, sig);
+      }, 1200);
     }
   });
 
