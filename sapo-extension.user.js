@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         SAPO EXTENSION
 // @namespace    sapo-extension
-// @version      1.1.0
+// @version      1.1.1
 // @description  Bộ công cụ tiện ích cho Sapo POS – tự động hóa thao tác bán hàng
 // @match        https://*.mysapo.net/admin/*
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_setClipboard
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/chinhcc7/sapo-extension/main/sapo-extension.user.js
 // @downloadURL  https://raw.githubusercontent.com/chinhcc7/sapo-extension/main/sapo-extension.user.js
@@ -26,6 +27,7 @@
   // ============================================================
   const SapoExt = (() => {
     const features = [];
+    const diag = {};   // mỗi tính năng có thể thêm hàm trả về thông tin chẩn đoán
     const STORE_KEY = 'sapoSettings';
     let settings = GM_getValue(STORE_KEY, null) || { global: { debug: true }, features: {} };
 
@@ -149,6 +151,8 @@
           .opts { margin-top: 6px; } .opts.off { opacity: .4; pointer-events: none; }
           label.opt { display: flex; gap: 6px; align-items: center; margin-top: 4px; cursor: pointer; }
           .foot { padding: 8px 14px; background: #f9fafb; font-size: 12px; }
+          .diag { margin-top: 8px; width: 100%; padding: 7px; border: 1px solid #1d4ed8; border-radius: 8px;
+                  background: #eff6ff; color: #1d4ed8; font-size: 12px; font-weight: 600; cursor: pointer; }
           .sw { position: relative; width: 36px; height: 20px; flex-shrink: 0; }
           .sw input { opacity: 0; width: 0; height: 0; }
           .sl { position: absolute; inset: 0; background: #d1d5db; border-radius: 20px; cursor: pointer; transition: .2s; }
@@ -162,7 +166,8 @@
           <header><div><b>SAPO EXTENSION</b><small>v${GM_info?.script?.version || ''}</small></div>
             <button class="x" title="Đóng">×</button></header>
           <div class="list"></div>
-          <div class="foot"><label class="opt"><input type="checkbox" class="dbg"> Ghi log ra Console (F12)</label></div>
+          <div class="foot"><label class="opt"><input type="checkbox" class="dbg"> Ghi log ra Console (F12)</label>
+            <button class="diag">Copy chẩn đoán (gửi cho người hỗ trợ)</button></div>
         </div>`;
 
       const fab = root.querySelector('.fab');
@@ -210,9 +215,20 @@
       const dbg = root.querySelector('.dbg');
       dbg.checked = settings.global.debug;
       dbg.onchange = () => { settings.global.debug = dbg.checked; save(); };
+
+      const diagBtn = root.querySelector('.diag');
+      diagBtn.onclick = async () => {
+        const info = { version: GM_info?.script?.version, url: location.href, time: new Date().toISOString(), settings };
+        for (const k in diag) { try { info[k] = diag[k](); } catch (e) { info[k] = 'LOI: ' + e.message; } }
+        info.pageText = document.body.innerText.slice(0, 1500);
+        const txt = JSON.stringify(info, null, 1);
+        try { GM_setClipboard(txt, 'text'); } catch (e) { try { await navigator.clipboard.writeText(txt); } catch (e2) {} }
+        diagBtn.textContent = 'Đã copy – dán (Ctrl+V) vào chat';
+        setTimeout(() => { diagBtn.textContent = 'Copy chẩn đoán (gửi cho người hỗ trợ)'; }, 4000);
+      };
     }
 
-    return { register: f => features.push(f), start, dom };
+    return { register: f => features.push(f), start, dom, diag };
   })();
 
   // ============================================================
@@ -256,6 +272,15 @@
       if (btn) btn.click();
       else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     }
+
+    SapoExt.diag.loyaltyPopup = () => {
+      const label = findLabel();
+      if (!label) return 'popup Loyalty dang dong';
+      const sw = dom.findNear(label, SWITCH);
+      let p = label; for (let i = 0; i < 3 && p.parentElement; i++) p = p.parentElement;
+      return { switchFound: !!sw, checked: sw && dom.isChecked(sw), disabled: sw && dom.isDisabled(sw),
+               html: p.outerHTML.replace(/\s+/g, ' ').slice(0, 2000) };
+    };
 
     return { findLabel, enableDiscount, close };
   })();
@@ -301,23 +326,34 @@
         return null;
       }
 
-      // Dòng hạng thành viên của khách, vd "kim cương: 520 Điểm"
+      // Dòng hạng thành viên của khách, vd "Hạng Vàng: 5,580 Điểm" (chữ có thể bị tách nhiều thẻ)
       function findTierLink() {
-        const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        let n;
-        while ((n = w.nextNode())) {
-          const t = (n.nodeValue || '').trim();
-          if (/^.{1,40}:\s*[\d.,]+\s*Điểm$/i.test(t) && !n.parentElement.closest('[role="dialog"], .modal')) {
-            return n.parentElement;
-          }
+        const RE = /^[^:\n]{1,40}:\s*[\d.,]+\s*Điểm$/i;
+        let best = null;
+        for (const el of document.body.querySelectorAll('*')) {
+          if (el.closest('#sapo-ext-root, [role="dialog"], .modal')) continue;
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t.length > 60 || !RE.test(t)) continue;
+          best = el;                                       // phần tử sau = sâu hơn
         }
-        return null;
+        return best;
       }
+      let lastReason = '';
+      const why = r => { if (r !== lastReason) { lastReason = r; log(r); } };
+      SapoExt.diag.autoOpen = () => {
+        const tier = findTierLink();
+        let html = 'KHONG THAY';
+        if (tier) {
+          let p = tier; for (let i = 0; i < 3 && p.parentElement; i++) p = p.parentElement;
+          html = p.outerHTML.replace(/\s+/g, ' ').slice(0, 2500);
+        }
+        return { lastReason, sig: orderSignature(), tierText: tier && tier.textContent, tierTag: tier && tier.tagName, tierHTML: html };
+      };
 
       function orderSignature() {
         const text = document.body.innerText;
         const count = (text.match(/Sản phẩm\s*\((\d+)\)/) || [])[1] || '0';
-        const subtotal = (text.match(/tiền hàng[^\n]*\n?[^\n]*?([\d.,]+)\s*đ/i) || [])[1] || '';
+        const subtotal = (text.match(/tiền hàng[\s\S]{0,60}?(\d[\d.,]*)\s*[đ₫]/i) || [])[1] || '';
         const customer = (text.match(/[^\n]{1,60}-\s*0\d{8,10}/) || [])[0] || '';
         return { count: +count, sig: `${customer}|${count}|${subtotal}` };
       }
@@ -349,9 +385,10 @@
       onDomChange(() => {
         if (busy || Loyalty.findLabel()) return;          // đang chạy hoặc popup đang mở
         const tier = findTierLink();
-        if (!tier) return;                                // khách chưa có hạng / chưa chọn khách
+        if (!tier) return why('Chưa thấy dòng hạng thành viên (chưa chọn khách có hạng?)');
         const { count, sig } = orderSignature();
-        if (count < 1 || sig === lastSig) return;
+        if (count < 1) return why('Đơn chưa có sản phẩm');
+        if (sig === lastSig) return why('Đơn không đổi, không chạy lại');
         lastSig = sig;
         run(tier, sig);
       }, 1200);
